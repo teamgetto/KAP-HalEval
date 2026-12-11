@@ -156,7 +156,7 @@ def distort_number(num_str):
         return num_str
 
 DIR_PAIRS = [
-    ("artış", "düşüş"), ("büyüme", "gerileme"), ("kar", "zarar"),
+    ("artış", "düşüş"), ("büyüme", "gerileme"), ("kar", "zarar"), ("kâr", "zarar"),
     ("kazanç", "kayıp"), ("yükseldi", "düştü"), ("arttı", "azaldı"),
     ("olumlu", "olumsuz"), ("güçlü", "zayıf"), ("iyileşme", "kötüleşme"),
 ]
@@ -178,8 +178,11 @@ def hall_type1(text):
 
 def hall_type2(text):
     for orig, rep in DIR_PAIRS:
-        if orig in text.lower():
-            return re.sub(orig, rep, text, count=1, flags=re.IGNORECASE), True
+        # Unicode word boundaries avoid corrupting words such as "karar".
+        changed, count = re.subn(r'\b' + re.escape(orig) + r'\b', rep,
+                                 text, count=1, flags=re.IGNORECASE)
+        if count:
+            return changed, True
     return text, False
 
 def hall_type3(text):
@@ -189,9 +192,11 @@ def hall_type3(text):
     return '.'.join(sentences), True
 
 def hall_type4(text):
-    t, _ = hall_type1(text)
-    t, ok = hall_type2(t)
-    return t, True
+    t, number_ok = hall_type1(text)
+    t, direction_ok = hall_type2(t)
+    if number_ok and direction_ok and t != text:
+        return t, True
+    return text, False
 
 HALL_FUNCS = {
     1: ("Numerical Distortion", hall_type1),
@@ -211,7 +216,7 @@ for doc_idx, row in df_summaries.iterrows():
     ht = random.choices(list(HALL_WEIGHTS.keys()), weights=list(HALL_WEIGHTS.values()), k=1)[0]
     hname, hfunc = HALL_FUNCS[ht]
     htext, ok = hfunc(row['original_summary'])
-    if not ok:
+    if not ok or htext == row['original_summary']:
         htext, _ = hall_type3(row['original_summary'])
         hname = "Fabricated Context"
     hall_rows.append({
@@ -252,11 +257,37 @@ try:
 except Exception:
     use_tr = False
 
+def encode_full_text(model, text):
+    """Token windows, including special tokens, cover the entire input.
+
+    Pool window embeddings by content-token count. Use token IDs directly to
+    avoid decode/re-tokenize changes and silent truncation at window boundaries.
+    """
+    tokenizer = model.tokenizer
+    budget = model.max_seq_length - tokenizer.num_special_tokens_to_add(pair=False)
+    if budget < 1:
+        raise ValueError("Encoder has no room for content tokens")
+    ids = tokenizer.encode(str(text), add_special_tokens=False)
+    windows = [ids[i:i + budget] for i in range(0, len(ids), budget)] or [[]]
+    vectors, weights = [], []
+    for window in windows:
+        features = tokenizer.prepare_for_model(
+            window, add_special_tokens=True, return_attention_mask=True,
+            return_tensors='pt', truncation=False)
+        features = {key: value.to(model.device) for key, value in features.items()}
+        model.eval()
+        with torch.no_grad():
+            vector = model(features)['sentence_embedding'].detach().cpu().numpy()[0]
+        vectors.append(vector)
+        weights.append(max(1, len(window)))
+    return np.average(vectors, axis=0, weights=weights).reshape(1, -1)
+
+
 def get_sims(model, df, desc=""):
     sims = []
     for _, row in tqdm(df.iterrows(), total=len(df), desc=desc):
-        e1 = model.encode([str(row['source_document'])[:512]], convert_to_numpy=True)
-        e2 = model.encode([str(row['generated_summary'])[:512]], convert_to_numpy=True)
+        e1 = encode_full_text(model, row['source_document'])
+        e2 = encode_full_text(model, row['generated_summary'])
         sims.append(float(cosine_similarity(e1, e2)[0][0]))
     return sims
 
@@ -337,9 +368,8 @@ print("\n" + "=" * 60)
 print("Lexical / token-level baseline hesaplaniyor")
 print("=" * 60)
 
-# TF-IDF cosine: korpus = validation+test tum source+summary metinleri
-corpus = (df_val['source_document'].tolist() + df_val['generated_summary'].tolist() +
-          df_test['source_document'].tolist() + df_test['generated_summary'].tolist())
+# Fit vocabulary and IDF on calibration documents only; test is transform-only.
+corpus = df_val['source_document'].tolist() + df_val['generated_summary'].tolist()
 tfidf = TfidfVectorizer(max_features=20000)
 tfidf.fit(corpus)
 
@@ -377,7 +407,7 @@ except Exception as e:
     HAVE_BSP = False
 
 # =============================================================================
-# HÜCRE 8: LLM Zero-Shot Detector Baselines (100% coverage)
+# HÜCRE 8: LLM Zero-Shot Detector Baselines (verified call coverage)
 # =============================================================================
 print("\n" + "=" * 60)
 print("LLM zero-shot detector baseline'lari hesaplaniyor")
@@ -418,7 +448,7 @@ def claude_haiku_verdict(doc, summary, retries=3):
                 return v
         except Exception:
             time.sleep(2)
-    return random.choice([0, 1])  # cozulemeyen durumda rastgele (nadir olmali)
+    return None
 
 def gpt4o_verdict(doc, summary, retries=3):
     for attempt in range(retries):
@@ -433,7 +463,7 @@ def gpt4o_verdict(doc, summary, retries=3):
                 return v
         except Exception:
             time.sleep(2)
-    return random.choice([0, 1])
+    return None
 
 def llama3_verdict(doc, summary, retries=3):
     for attempt in range(retries):
@@ -448,12 +478,19 @@ def llama3_verdict(doc, summary, retries=3):
                 return v
         except Exception:
             time.sleep(2)
-    return random.choice([0, 1])
+    return None
 
 def run_llm_detector(verdict_fn, df, desc):
     preds = []
     for _, row in tqdm(df.iterrows(), total=len(df), desc=desc):
         preds.append(verdict_fn(row['source_document'], row['generated_summary']))
+    successful = sum(p in (0, 1) for p in preds)
+    coverage = successful / len(preds) if preds else 0.0
+    print(f"{desc}: successful-call coverage={coverage:.1%} ({successful}/{len(preds)})")
+    if successful != len(preds) or not preds:
+        raise RuntimeError(
+            f"{desc}: baseline unavailable; {len(preds) - successful} failed verdicts. "
+            "Fix API access/responses and rerun; no random predictions were substituted.")
     return preds
 
 # Claude Haiku (her zaman calisir, ayni model ozet uretiminde de kullanildi)
@@ -685,11 +722,11 @@ print("=" * 60)
 def get_sentence_level_sims(model, df, agg='min'):
     sims = []
     for _, row in tqdm(df.iterrows(), total=len(df), desc=f"SentAgg-{agg}"):
-        doc_emb = model.encode([str(row['source_document'])[:512]], convert_to_numpy=True)
+        doc_emb = encode_full_text(model, row['source_document'])
         sentences = [s.strip() for s in str(row['generated_summary']).split('.') if s.strip()]
         if not sentences:
             sims.append(0.0); continue
-        sent_embs = model.encode(sentences, convert_to_numpy=True)
+        sent_embs = np.concatenate([encode_full_text(model, s) for s in sentences])
         sent_sims = cosine_similarity(doc_emb, sent_embs)[0]
         sims.append(float(sent_sims.min()) if agg == 'min' else float(sent_sims.max()))
     return sims
@@ -761,8 +798,7 @@ sims_t256_test = get_sims_truncated(model_mpnet, df_test, 256, "Trunc256-Test")
 tau_t256, _ = optimize_tau(sims_t256_val, labels_val)
 res_t256 = eval_model(sims_t256_test, labels_test, tau_t256)
 
-# Trunc-512 (default, karakter-tabanli sims_mpnet_test ile TUTARLI OLMASI icin
-# ayni token-tabanli yontemle yeniden hesaplaniyor)
+# Trunc-512 is an explicit truncation ablation, unlike the full-input baseline.
 sims_t512_val  = get_sims_truncated(model_mpnet, df_val,  512, "Trunc512-Val")
 sims_t512_test = get_sims_truncated(model_mpnet, df_test, 512, "Trunc512-Test")
 tau_t512, _ = optimize_tau(sims_t512_val, labels_val)
